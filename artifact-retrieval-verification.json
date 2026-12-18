@@ -1,11 +1,11 @@
 {
-  "runId": 36638419734,
-  "runUrl": "https://github.com/ROYIN001/Orbitlab/actions/runs/36638419734",
-  "artifactId": 11065801415,
-  "artifactZipSha256": "e5ca07353c8d9943d04f9f50ed0124dac43dc8515cffe365c3db7f59a5c48bb9",
+  "runId": 36640532239,
+  "runUrl": "https://github.com/ROYIN001/Orbitlab/actions/runs/36640532239",
+  "artifactId": 11066063940,
+  "artifactZipSha256": "66bad26107c174ec0060f4b4ac53165da93c2ac7e8da6774d84c62e53a4504d3",
   "apiDigestMatched": true,
   "zipIntegrityPassed": true,
-  "sourceSha": "277f41dd6cbd46d1b03d97bcc060258ec8c7554a",
+  "sourceSha": "4cf7e3fe6e5ef36bea37a4b1d275d3e56e7dd58c",
   "files": [
     {
       "name": "orbitlab-case-theos2-th.html",
@@ -19,8 +19,8 @@
     },
     {
       "name": "orbitlab-case-theos2-th.docx",
-      "bytes": 20948,
-      "sha256": "56f388f0d74b7b8a9cecd5e7147f1d1fb0a77d0f2ce2e781578e47802e8313ba"
+      "bytes": 21083,
+      "sha256": "4ffad69de00eeb159d2982cd3adea750b9cb1ef5ceebb1e5797afce7d5a231a7"
     },
     {
       "name": "orbitlab-case-theos2-key-th.docx",
@@ -39,8 +39,8 @@
     },
     {
       "name": "orbitlab-case-theos2-ru.docx",
-      "bytes": 20030,
-      "sha256": "5002d5718d5bd1ae1f4bd0b33bae8d0b97d6551f540d70ef75cf95fa4989c0a4"
+      "bytes": 20165,
+      "sha256": "012bad686b8b315718a643c8a72cfc6d358eaa5b478ef79d249cff8532843a2f"
     },
     {
       "name": "orbitlab-case-theos2-key-ru.docx",
@@ -59,8 +59,8 @@
     },
     {
       "name": "orbitlab-case-cz5b-th.docx",
-      "bytes": 24777,
-      "sha256": "95a3b304ade96fed2793aae3b2487a5b17ffc1616550967332e4c5cac577ec49"
+      "bytes": 24966,
+      "sha256": "3e004016319e00b2335ff913d41f268fa21745b4d71113f2b92da59692c1b850"
     },
     {
       "name": "orbitlab-case-cz5b-key-th.docx",
@@ -79,8 +79,8 @@
     },
     {
       "name": "orbitlab-case-cz5b-ru.docx",
-      "bytes": 23412,
-      "sha256": "a21ed0b014c717c80ab1a28c13daa67bacf855d0b6986fc11fb08af24e32b40b"
+      "bytes": 23601,
+      "sha256": "5f9f678242818fb61a6e90deb5a397f4126db1cb06c35f1c288bcc038481c2be"
     },
     {
       "name": "orbitlab-case-cz5b-key-ru.docx",
@@ -89,8 +89,8 @@
     },
     {
       "name": "orbitlab-case-iridium-th.html",
-      "bytes": 10978,
-      "sha256": "35b8a8f12665af09b2c5fb550a1cf9b5c12b893ad006a4627e67dcd809745856"
+      "bytes": 10996,
+      "sha256": "146a27cad8fac8bd03631643df887cb6a7e9a239999447ceab0cf8f5e07430f4"
     },
     {
       "name": "orbitlab-case-iridium-key-th.html",
@@ -99,8 +99,8 @@
     },
     {
       "name": "orbitlab-case-iridium-th.docx",
-      "bytes": 62460,
-      "sha256": "b97861a2355e5c449b9f7f920620ba2a2a24abfa7390444a4b175db1f99c40a6"
+      "bytes": 62783,
+      "sha256": "f24c60650b6b419ed7d8c0d76137ea24df67863c516acd9e730abf40177b84cd"
     },
     {
       "name": "orbitlab-case-iridium-key-th.docx",
@@ -109,8 +109,8 @@
     },
     {
       "name": "orbitlab-case-iridium-ru.html",
-      "bytes": 9775,
-      "sha256": "72c3ee1c9eb17a3854798e5f73a7f18a48060973d98b0e837497330fdfe0b4de"
+      "bytes": 9793,
+      "sha256": "d680feb2950c391993309f2836ab2edc2a6559b180747c809ae8c0068309a976"
     },
     {
       "name": "orbitlab-case-iridium-key-ru.html",
@@ -119,8 +119,8 @@
     },
     {
       "name": "orbitlab-case-iridium-ru.docx",
-      "bytes": 62976,
-      "sha256": "b387f0dd0af7a65be54c57f8d1cc023541f7f680715fcc942af0b65ab6526b13"
+      "bytes": 63296,
+      "sha256": "1abc1b26ea14ab42e347492e27a85fad8f8a60981a0f3f1506e512f97d44f5a9"
     },
     {
       "name": "orbitlab-case-iridium-key-ru.docx",
@@ -150,5 +150,5 @@
       "screenshot": "iridium-export-controls.png"
     }
   ],
-  "producer": "GitHub Actions Chromium through visible app controls, actual download events; desktop IAB probe is excluded"
+  "producer": "GitHub Actions Chromium through visible app controls, actual download events; desktop IAB and local module fixtures are excluded"
 }
