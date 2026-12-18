@@ -1,26 +1,40 @@
 /**
- * The long-term propagator on the astro base (docs/development/plan/S20-WO.md, section 7, "The interface"):
- * the Cowell core (core.ts) in the base's types, the front the app calls (front.ts) in the old propagator's,
- * the density, the activity and NRLMSISE-00. The two layers each have a vector type: `V3` here is the front's
- * tuple, and `Vec3` the base's object type.
+ * The lesson packs' sources, by pack id, in the order the app lists them
+ * (`BUNDLED_PACKS`, src/lessons/packs.ts), and the text of each pack's file
+ * (roadmap T03). `scripts/lesson-packs.ts` writes these texts to
+ * public/lessons/packs/; tests/lesson-packs.test.ts holds the committed
+ * files to them. Not imported by the app (see common.ts).
  */
-export {
-  DEFAULT_CONSTANTS, gcrfToTemeState, propagateCowell, secularRates, temeToGcrfState,
-  type Body, type Constants, type CowellOptions, type CowellResult, type Drag, type EopAt, type Field, type Forces,
-  type ShadowEventKind,
-} from './core';
-export {
-  ALL_FORCES, REENTRY_ALTITUDE, dragRates, elementsOf, propagate, stateAt,
-  type Elements, type ForceModel, type OrbitSample, type PropagationOptions, type PropagationResult, type Spacecraft,
-  type V3,
-} from './front';
-export { meanFromOsc, oscFromMean } from './short-period';
-export { TOP_OF_ATMOSPHERE, airDensity, heightKm, msisInput } from './density';
-export {
-  ECSS_LEVELS, indicesAt, indicesOver,
-  type Activity, type DailyActivity, type EcssLevel, type Indices,
-} from './activity';
-export { MSIS_DEFAULT_SWITCHES, gtd7, gtd7d, msisDensity, type MsisInput, type MsisOutput } from './msis';
-export type { State } from '../base/frames';
-export type { Jd2 } from '../base/time';
-export type { V3 as Vec3 } from '../base/geodesy';
+import { readAnyLesson, lessonFileText, type FileIssue } from '../lesson-file';
+import type { CatalogLesson } from '../types';
+import type { PackSource } from './common';
+import { IPST_BASIC } from './ipst-basic';
+import { IPST_EARTH_SPACE } from './ipst-earth-space';
+import { IPST_PHYSICS } from './ipst-physics';
+import { RTAF_ACADEMY } from './rtaf-academy';
+import { RU_24_05_06 } from './ru-24-05-06';
+
+export const PACK_SOURCES: Readonly<Record<string, PackSource>> = {
+  'ipst-basic': IPST_BASIC,
+  'ipst-earth-space': IPST_EARTH_SPACE,
+  'ipst-physics': IPST_PHYSICS,
+  'rtaf-academy': RTAF_ACADEMY,
+  'ru-24-05-06': RU_24_05_06,
+};
+
+/**
+ * A pack's file text, its lessons first read through the lesson-file reader
+ * (as the built-in lessons are), so each mission is the normalised document a
+ * file holds; with what reading them reported, which the tests hold empty.
+ */
+export function packFileText(id: string): { text: string; lessons: CatalogLesson[]; issues: FileIssue[] } {
+  const source = PACK_SOURCES[id];
+  if (!source) throw new Error(`no pack ${id}`);
+  const issues: FileIssue[] = [];
+  const lessons: CatalogLesson[] = [];
+  source.lessons.forEach((raw, i) => {
+    const lesson = readAnyLesson(raw, `${id}.lessons[${i}]`, issues);
+    if (lesson) lessons.push(lesson);
+  });
+  return { text: lessonFileText(lessons, [], source.pack), lessons, issues };
+}
