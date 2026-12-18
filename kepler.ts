@@ -1,110 +1,470 @@
 /**
- * Two-body propagation of the astro base (PF-15): one universal-variable step
- * for the ellipse, the parabola and the hyperbola. Metres, seconds, m^3/s^2.
+ * The orbit playground's physics (roadmap O01, docs/ROADMAP-PART2-3.md): an
+ * orbit given by its classical elements, carried forward by Kepler's equation
+ * and, when asked, by the secular drift the Earth's oblateness (J2) gives the
+ * node, the perigee and the mean motion; what the orbit is (period, speeds,
+ * energy, the ground track's shift); Kepler's three laws as numbers that can
+ * be checked; and Newton's cannon.
+ *
+ * DOM-free, SI units and radians, the simulator's ECI frame
+ * (src/physics/orbital.ts, whose conversions it uses). The mean elements here
+ * are first-order Brouwer/Kozai means — the same secular rates the launch
+ * planner uses for sun-synchronous orbits — which is what a playground needs
+ * and what the published repeat cycles of Earth-observation satellites are
+ * computed with; tests/kepler.test.ts holds it to them.
  */
-import type { State } from './frames';
+import { DEG, J2_EARTH, MU_EARTH, OMEGA_EARTH, R_EARTH } from '../physics/constants';
+import {
+  elementsFromState, gmst, meanFromTrue, perifocalToEci, stateFromElements, sunSyncInclination, trueFromMean, wrap2pi, wrapPi,
+} from '../physics/orbital';
+import { cross, scale, sub, type Vec3 } from '../physics/vec3';
+import { groundPoint } from './ground-point';
 
-/** Cap on the passes of the solver (the bracket's own growth is capped apart). */
-const KEPLER_MAX_ITER = 100;
-const MAX_BRACKET = 2200;
+const TWO_PI = 2 * Math.PI;
 
-/** True unless every argument is finite (x * 0 is 0 only for a finite x, and cannot overflow). */
-const nonFinite = (...a: number[]) => a.reduce((s, v) => s + v * 0, 0) !== 0;
-const NAN_STATE = (): State => ({ r: { x: NaN, y: NaN, z: NaN }, v: { x: NaN, y: NaN, z: NaN } });
+/** An orbit at an epoch: mean classical elements, and where on it the satellite is then. */
+export interface Orbit {
+  /** semi-major axis, m */
+  a: number;
+  e: number;
+  /** inclination, right ascension of the ascending node, argument of perigee, rad */
+  i: number;
+  raan: number;
+  argp: number;
+  /** mean anomaly at the epoch, rad */
+  m0: number;
+  /** the epoch, Julian date (UTC) */
+  jd0: number;
+}
 
-/**
- * Stumpff functions c2 = (1 - cos z) / z^2 and c3 = (z - sin z) / z^3 with
- * psi = z^2 (z imaginary for psi < 0). The series of c_k = sum (-psi)^j / (2j + k)!
- * serves wherever |psi| < 1; beyond, c2 is taken in its half-angle form
- * 2 sin^2(z/2) / z^2 (sinh for psi < 0), which keeps the digits the textbook form loses.
- */
-function stumpff(psi: number): [number, number] {
-  if (Math.abs(psi) < 1) {
-    let t2 = 1 / 2, t3 = 1 / 6, c2 = 0, c3 = 0;
-    for (let j = 0; j < 12; j++) {
-      c2 += t2;
-      c3 += t3;
-      t2 *= -psi / ((2 * j + 3) * (2 * j + 4));
-      t3 *= -psi / ((2 * j + 4) * (2 * j + 5));
-    }
-    return [c2, c3];
-  }
-  if (psi > 0) {
-    const z = Math.sqrt(psi), h = Math.sin(z / 2);
-    return [(2 * h * h) / psi, (z - Math.sin(z)) / (psi * z)];
-  }
-  const z = Math.sqrt(-psi), h = Math.sinh(z / 2);
-  return [(2 * h * h) / -psi, (Math.sinh(z) - z) / (-psi * z)];
+/** An orbit from its perigee and apogee altitudes above the equatorial radius, m. */
+export function apsidesToAE(perigeeAlt: number, apogeeAlt: number): { a: number; e: number } {
+  const rp = R_EARTH + Math.min(perigeeAlt, apogeeAlt), ra = R_EARTH + Math.max(perigeeAlt, apogeeAlt);
+  return { a: (rp + ra) / 2, e: (ra - rp) / (ra + rp) };
 }
 
 /**
- * The state dt seconds later on the two-body orbit through s, for any conic.
- * mu in m^3/s^2. The universal variable chi is found by Newton's method kept
- * inside a bracket (the time is monotonic in chi), at most KEPLER_MAX_ITER
- * passes, so it always ends. dt = 0 returns the input; r = 0, mu <= 0 or any
- * non-finite input gives NaN in every number. A state with r parallel to v is
- * outside the contract. If the cap on passes is ever reached the function
- * returns the last iterate inside the bracket, as finite numbers, without a
- * flag (no case tried has reached it). For a |dt| beyond what a double carries
- * through the solver (about 1e150 s and more, where t(chi) overflows) the
- * result is not defined: it may be NaN in every number.
+ * The orbit a state vector is on (osculating elements taken as the mean ones),
+ * at Julian date `jd`. An equatorial ellipse has no node for its perigee to
+ * be measured from: `elementsFromState` then leaves ω at 0 and measures ν
+ * from the perigee, so here the perigee's longitude goes into ω (Ω = 0), and
+ * the elements give back the state they came from — the orbit after a
+ * GTO→GEO plane change is one (O02).
  */
-export function keplerUniversal(s: State, dt: number, mu: number): State {
-  const { r, v } = s;
-  if (nonFinite(r.x, r.y, r.z, v.x, v.y, v.z, dt, mu)) return NAN_STATE();
-  const r0 = Math.hypot(r.x, r.y, r.z);
-  if (!(r0 > 0) || !(mu > 0) || !(Number.isFinite(r0))) return NAN_STATE();
-  if (dt === 0) return { r: { ...r }, v: { ...v } };
-
-  const sm = Math.sqrt(mu);
-  const v2 = v.x * v.x + v.y * v.y + v.z * v.z;
-  const sig0 = (r.x * v.x + r.y * v.y + r.z * v.z) / sm; // r0.v0 / sqrt(mu)
-  const alpha = 2 / r0 - v2 / mu; // 1/a
-  const zr = (r0 * v2) / mu - 1; // 1 - alpha r0
-
-  // F(chi) = t(chi) - dt and its slope r(chi) / sqrt(mu)
-  const eval_ = (chi: number) => {
-    const x2 = chi * chi, psi = alpha * x2;
-    const [c2, c3] = stumpff(psi);
-    const t = (sig0 * x2 * c2 + zr * x2 * chi * c3 + r0 * chi) / sm;
-    const rr = x2 * c2 + sig0 * chi * (1 - psi * c3) + r0 * (1 - psi * c2);
-    return { f: t - dt, d: rr / sm, c2, c3 };
-  };
-
-  // bracket: [0, w] for dt > 0, [-w, 0] for dt < 0, doubled until the sign changes
-  const sgn = dt > 0 ? 1 : -1;
-  const guess = (sm * dt) / r0;
-  let w = Math.min(Math.abs(guess), Math.sqrt(r0)); // growing from a small start keeps sinh and sin finite
-  let lo = 0, hi = 0;
-  for (let k = 0; k < MAX_BRACKET; k++) {
-    const f = sgn * eval_(sgn * w).f;
-    if (!(f < 0)) break; // reached, or beyond what a double holds
-    w *= 2;
+export function orbitFromState(r: Vec3, v: Vec3, jd: number): Orbit {
+  const el = elementsFromState(r, v);
+  let { raan, argp } = el;
+  const h = cross(r, v);
+  const hm = Math.hypot(h.x, h.y, h.z);
+  if (Math.hypot(h.x, h.y) <= 1e-10 * hm && el.e > 1e-10) {
+    // the eccentricity vector's longitude, measured the way the orbit turns (clockwise for a retrograde one)
+    const ev = sub(scale(cross(v, h), 1 / MU_EARTH), scale(r, 1 / Math.hypot(r.x, r.y, r.z)));
+    raan = 0;
+    argp = wrap2pi(h.z >= 0 ? Math.atan2(ev.y, ev.x) : -Math.atan2(ev.y, ev.x));
   }
-  if (sgn > 0) hi = w; else lo = -w;
-
-  let chi = Math.min(hi, Math.max(lo, guess));
-  for (let k = 0; k < KEPLER_MAX_ITER; k++) {
-    const e = eval_(chi);
-    if (e.f === 0) break;
-    if (e.f > 0) hi = chi; else lo = chi;
-    let next = chi - e.f / e.d;
-    if (Math.abs(next - chi) <= 4 * Number.EPSILON * Math.abs(chi)) { chi = next; break; } // the Newton step is below the last bits
-    if (!(next > lo && next < hi)) next = lo + (hi - lo) / 2; // outside the bracket (or not a number): bisect
-    chi = next;
-    if (hi - lo <= 64 * Number.EPSILON * Math.abs(chi)) break; // the bracket is down to rounding noise in t(chi)
+  if (el.e !== 1 && Math.abs(el.e - 1) < 1e-4) {
+    const hyperbolic = el.e > 1, delta = Math.abs(el.e - 1);
+    const nu = Math.atan2(Math.sin(el.nu), Math.cos(el.nu));
+    const anomaly = hyperbolic ? 2 * Math.atanh(Math.sqrt(delta / (1 + el.e)) * Math.tan(nu / 2))
+      : Math.atan2(Math.sqrt(delta * (1 + el.e)) * Math.sin(nu), el.e + Math.cos(nu));
+    // Keep a tiny signed phase; wrapping it around 2pi loses handoff time.
+    const m0 = delta * anomaly + el.e * anomalyRemainder(anomaly, hyperbolic);
+    // The energy is a subtraction of nearly equal terms here. Keep the
+    // returned a/e pair consistent with the well-conditioned angular momentum.
+    const a = hm * hm / MU_EARTH / ((1 - el.e) * (1 + el.e));
+    return { a, e: el.e, i: el.i, raan, argp, m0, jd0: jd };
   }
+  return { a: el.a, e: el.e, i: el.i, raan, argp, m0: el.e < 1 ? meanFromTrue(el.nu, el.e) : hyperbolicMeanFromTrue(el.nu, el.e), jd0: jd };
+}
 
-  const { c2, c3 } = eval_(chi);
-  const x2 = chi * chi, psi = alpha * x2;
-  const f = 1 - (x2 * c2) / r0;
-  const g = dt - (x2 * chi * c3) / sm;
-  const p = { x: f * r.x + g * v.x, y: f * r.y + g * v.y, z: f * r.z + g * v.z };
-  const rn = Math.hypot(p.x, p.y, p.z);
-  const fd = (sm * chi * (psi * c3 - 1)) / (rn * r0);
-  const gd = 1 - (x2 * c2) / rn;
+// ─── a hyperbola (a transfer fast enough to escape, O02) ────────────────────
+
+/** The hyperbolic mean anomaly e sinh H − H at true anomaly ν (e > 1). */
+export function hyperbolicMeanFromTrue(nu: number, e: number): number {
+  const nuW = wrapPi(nu);
+  const H = 2 * Math.atanh(Math.sqrt((e - 1) / (e + 1)) * Math.tan(nuW / 2));
+  return e * Math.sinh(H) - H;
+}
+
+/** The true anomaly at hyperbolic mean anomaly M (e > 1), by Newton on e sinh H − H = M. */
+export function hyperbolicTrueFromMean(M: number, e: number): number {
+  let H = Math.asinh(M / e);
+  for (let k = 0; k < 60; k++) {
+    const f = e * Math.sinh(H) - H - M, d = e * Math.cosh(H) - 1;
+    const step = f / d;
+    H -= step;
+    if (Math.abs(step) < 1e-14 * Math.max(1, Math.abs(H))) break;
+  }
+  return 2 * Math.atan(Math.sqrt((e + 1) / (e - 1)) * Math.tanh(H / 2));
+}
+
+/** Whether the orbit is a closed one that clears the ground. */
+export const isBound = (o: Pick<Orbit, 'a' | 'e'>): boolean => o.e >= 0 && o.e < 1 && o.a > 0;
+export const perigeeRadius = (o: Pick<Orbit, 'a' | 'e'>): number => o.a * (1 - o.e);
+export const apogeeRadius = (o: Pick<Orbit, 'a' | 'e'>): number => o.a * (1 + o.e);
+/** The orbit passes below the surface (the equatorial radius): it hits the Earth. */
+export const hitsEarth = (o: Pick<Orbit, 'a' | 'e'>): boolean => perigeeRadius(o) < R_EARTH;
+
+// ─── J2's secular drift ─────────────────────────────────────────────────────
+
+export interface SecularRates {
+  /** rad/s: the node's regression, the perigee's rotation, and the mean anomaly's rate */
+  raanDot: number;
+  argpDot: number;
+  meanMotion: number;
+}
+
+/**
+ * Secular rates, first order in J2 (Vallado, *Fundamentals of Astrodynamics
+ * and Applications*, §9.6): Ω̇ = −3/2 n J2 (R/p)² cos i,
+ * ω̇ = 3/4 n J2 (R/p)² (5 cos² i − 1), Ṁ = n [1 + 3/4 J2 (R/p)² √(1−e²) (3 cos² i − 1)].
+ * With `j2` off, the two-body rates: Kepler's orbit, which never turns.
+ */
+export function secularRates(o: Pick<Orbit, 'a' | 'e' | 'i'>, j2: boolean): SecularRates {
+  const n = Math.sqrt(MU_EARTH / (o.a * o.a * o.a));
+  if (!j2) return { raanDot: 0, argpDot: 0, meanMotion: n };
+  const p = o.a * (1 - o.e * o.e), k = J2_EARTH * (R_EARTH / p) ** 2, c = Math.cos(o.i);
   return {
-    r: p,
-    v: { x: fd * r.x + gd * v.x, y: fd * r.y + gd * v.y, z: fd * r.z + gd * v.z },
+    raanDot: -1.5 * n * k * c,
+    argpDot: 0.75 * n * k * (5 * c * c - 1),
+    meanMotion: n * (1 + 0.75 * k * Math.sqrt(1 - o.e * o.e) * (3 * c * c - 1)),
   };
+}
+
+export interface OrbitState {
+  /** seconds since the epoch */
+  t: number;
+  r: Vec3;
+  v: Vec3;
+  /** true anomaly and the node and perigee as they have drifted, rad */
+  nu: number;
+  raan: number;
+  argp: number;
+  /** Greenwich sidereal angle, rad, and the sub-satellite point, rad and m */
+  theta: number;
+  lat: number;
+  lon: number;
+  alt: number;
+}
+
+/** Stable x − sin(x), or sinh(x) − x, where direct subtraction loses digits. */
+function anomalyRemainder(x: number, hyperbolic: boolean): number {
+  if (Math.abs(x) > 0.1) return hyperbolic ? Math.sinh(x) - x : x - Math.sin(x);
+  let term = x * x * x / 6, sum = term;
+  for (let k = 2; k < 10; k++) {
+    term *= (hyperbolic ? 1 : -1) * x * x / (2 * k * (2 * k + 1));
+    sum += term;
+  }
+  return sum;
+}
+
+/** Existing elliptic/hyperbolic conics close to e=1; not a parabolic model. */
+function nearParabolicState(o: Orbit, mean: number, raan: number, argp: number): Pick<OrbitState, 'r' | 'v' | 'nu'> {
+  const hyperbolic = o.e > 1, e = o.e;
+  if (!hyperbolic) {
+    // Retain tiny signed anomalies: adding 2pi before taking a remainder
+    // would erase the time since periapsis on a very long-period ellipse.
+    mean %= TWO_PI;
+    if (mean > Math.PI) mean -= TWO_PI;
+    if (mean < -Math.PI) mean += TWO_PI;
+  }
+  const target = Math.abs(mean), delta = Math.abs(e - 1);
+  const equation = (x: number): number => delta * x + e * anomalyRemainder(x, hyperbolic);
+  let low = 0, high = hyperbolic ? Math.max(1, Math.asinh(target / e) + 1) : Math.PI;
+  while (hyperbolic && equation(high) < target) high *= 2;
+  for (let k = 0; k < 80 && target !== 0; k++) {
+    const middle = (low + high) / 2;
+    if (middle === low || middle === high) break;
+    if (equation(middle) > target) high = middle; else low = middle;
+  }
+  const anomaly = target === 0 ? 0 : Math.sign(mean) * (low + high) / 2;
+  const a = Math.abs(o.a), n = Math.sqrt(MU_EARTH / a ** 3), b = Math.sqrt(delta * (1 + e));
+  const half = hyperbolic ? Math.sinh(anomaly / 2) : Math.sin(anomaly / 2);
+  const sn = hyperbolic ? Math.sinh(anomaly) : Math.sin(anomaly);
+  const cs = hyperbolic ? Math.cosh(anomaly) : Math.cos(anomaly);
+  const denominator = delta + 2 * e * half * half;
+  // Cartesian eccentric-anomaly coordinates avoid the ill-conditioned
+  // p/(1+e*cos(nu)) conversion near a hyperbola's asymptote as well.
+  const x = a * (delta - 2 * half * half), y = a * b * sn;
+  const rotate = perifocalToEci(o.i, raan, argp);
+  return {
+    r: rotate({ x, y, z: 0 }),
+    v: rotate({ x: -a * n * sn / denominator, y: a * n * b * cs / denominator, z: 0 }),
+    nu: hyperbolic ? Math.atan2(y, x) : wrap2pi(Math.atan2(y, x)),
+  };
+}
+
+/** Where the satellite is `t` seconds after the epoch (on a hyperbola, Kepler's alone). */
+export function stateAt(o: Orbit, t: number, j2: boolean): OrbitState {
+  const nearParabolic = o.e !== 1 && Math.abs(o.e - 1) < 1e-4;
+  if (o.e >= 1) {
+    const n = Math.sqrt(MU_EARTH / Math.abs(o.a) ** 3);
+    const stable = nearParabolic ? nearParabolicState(o, o.m0 + n * t, o.raan, o.argp) : null;
+    const nu = stable?.nu ?? hyperbolicTrueFromMean(o.m0 + n * t, o.e);
+    const { r, v } = stable ?? stateFromElements(o.a, o.e, o.i, o.raan, o.argp, nu);
+    const theta = gmst(o.jd0 + t / 86400);
+    const g = groundPoint(r.x, r.y, r.z, theta);
+    return { t, r, v, nu, raan: o.raan, argp: o.argp, theta, lat: g.lat, lon: wrapPi(Math.atan2(r.y, r.x) - theta), alt: g.alt };
+  }
+  const rates = secularRates(o, j2);
+  const raan = wrap2pi(o.raan + rates.raanDot * t), argp = wrap2pi(o.argp + rates.argpDot * t);
+  const stable = nearParabolic ? nearParabolicState(o, o.m0 + rates.meanMotion * t, raan, argp) : null;
+  const nu = stable?.nu ?? trueFromMean(o.m0 + rates.meanMotion * t, o.e);
+  const { r, v } = stable ?? stateFromElements(o.a, o.e, o.i, raan, argp, nu);
+  const theta = gmst(o.jd0 + t / 86400);
+  const g = groundPoint(r.x, r.y, r.z, theta);
+  return { t, r, v, nu, raan, argp, theta, lat: g.lat, lon: wrapPi(Math.atan2(r.y, r.x) - theta), alt: g.alt };
+}
+
+// ─── what the orbit is ──────────────────────────────────────────────────────
+
+export interface OrbitFacts {
+  /** anomalistic period (two-body), s, and the nodal period with the drift, s */
+  period: number;
+  nodalPeriod: number;
+  revsPerDay: number;
+  perigeeAlt: number;
+  apogeeAlt: number;
+  /** speeds at perigee and apogee (vis-viva), m/s */
+  vPerigee: number;
+  vApogee: number;
+  /** specific orbital energy, J/kg; specific angular momentum, m²/s */
+  energy: number;
+  h: number;
+  /** Kepler's second law: the area the radius sweeps each second, m²/s (h/2) */
+  arealVelocity: number;
+  /** Kepler's third law: T²/a³, s²/m³ — the same for every orbit of the Earth (4π²/μ) */
+  keplerConstant: number;
+  /** rad/s */
+  raanDot: number;
+  argpDot: number;
+  /** the ground track's step west at the equator from one ascending node to the next, rad */
+  trackShift: number;
+  /** the node keeps pace with the Sun to within 1 % (a sun-synchronous orbit) */
+  sunSynchronous: boolean;
+}
+
+/** The mean Sun's motion along the equator, rad/s (one turn per tropical year). */
+export const SUN_RATE = TWO_PI / (365.2422 * 86400);
+
+export function orbitFacts(o: Orbit, j2: boolean): OrbitFacts {
+  const n = Math.sqrt(MU_EARTH / (o.a * o.a * o.a));
+  const rates = secularRates(o, j2);
+  const rp = perigeeRadius(o), ra = apogeeRadius(o);
+  const h = Math.sqrt(MU_EARTH * o.a * (1 - o.e * o.e));
+  const period = TWO_PI / n;
+  const nodalPeriod = TWO_PI / (rates.meanMotion + rates.argpDot);
+  return {
+    period, nodalPeriod, revsPerDay: 86400 / nodalPeriod,
+    perigeeAlt: rp - R_EARTH, apogeeAlt: ra - R_EARTH,
+    vPerigee: h / rp, vApogee: h / ra,
+    energy: -MU_EARTH / (2 * o.a), h, arealVelocity: h / 2,
+    keplerConstant: (period * period) / (o.a * o.a * o.a),
+    raanDot: rates.raanDot, argpDot: rates.argpDot,
+    trackShift: (OMEGA_EARTH - rates.raanDot) * nodalPeriod,
+    sunSynchronous: j2 && Math.abs(rates.raanDot - SUN_RATE) < 0.01 * SUN_RATE,
+  };
+}
+
+/**
+ * The mean Sun's right ascension at Julian date `jd`, rad: the fictitious
+ * Sun that keeps mean solar time, moving along the equator at `SUN_RATE`
+ * (its mean longitude, 280.460° at J2000.0 plus 0.9856474° a day — the
+ * Astronomical Almanac's low-precision solar formula).
+ */
+export function meanSunRightAscension(jd: number): number {
+  return wrap2pi((280.46 + 0.9856474 * (jd - 2451545.0)) * DEG);
+}
+
+/**
+ * The mean local solar time at the ascending node, hours in [0, 24): 12 h
+ * when the node points at the mean Sun. This is the LTAN a sun-synchronous
+ * mission is specified by (Landsat's and Sentinel-2's 10:30 is at the
+ * descending node, twelve hours from this one). The launch planner's
+ * `raanFromLtan` (src/physics/mission.ts) aims at the true Sun instead; the
+ * two differ by the equation of time, at most about 16 minutes.
+ */
+export function nodeLocalTime(raan: number, jd: number): number {
+  const h = 12 + (wrapPi(raan - meanSunRightAscension(jd)) / TWO_PI) * 24;
+  return ((h % 24) + 24) % 24;
+}
+
+/** The node that puts the ascending node at mean local time `hours` on Julian date `jd`, rad. */
+export function raanForLocalTime(hours: number, jd: number): number {
+  return wrap2pi(meanSunRightAscension(jd) + ((hours - 12) / 24) * TWO_PI);
+}
+
+/** The sun-synchronous inclination for this size and shape of orbit (with J2), rad; null where none exists. */
+export function sunSynchronousInclination(o: Pick<Orbit, 'a' | 'e'>): number | null {
+  const i = sunSyncInclination(o.a, o.e);
+  // sunSyncInclination clamps cos i to [−1, 1]: at the clamp no inclination turns the node fast enough
+  return Math.abs(Math.cos(i)) >= 1 - 1e-12 ? null : i;
+}
+
+/**
+ * The circular orbit whose ground track repeats after `revs` revolutions in
+ * `days` days, sun-synchronous when `sso` (else at inclination `i`): the
+ * semi-major axis, found by bisection on the repeat condition
+ * revs · T_N · (ω⊕ − Ω̇) = days · 2π. This is how the altitude of an
+ * Earth-observation satellite is chosen.
+ */
+export function repeatOrbit(revs: number, days: number, sso: boolean, i = 0): { a: number; i: number } {
+  const condition = (a: number): { f: number; i: number } => {
+    const inc = sso ? sunSyncInclination(a) : i;
+    const f = orbitFacts({ a, e: 0, i: inc, raan: 0, argp: 0, m0: 0, jd0: 0 }, true);
+    return { f: revs * f.nodalPeriod * (OMEGA_EARTH - f.raanDot) - days * TWO_PI, i: inc };
+  };
+  let lo = R_EARTH + 150e3, hi = R_EARTH + 5000e3;
+  for (let k = 0; k < 100; k++) {
+    const mid = (lo + hi) / 2;
+    if (condition(mid).f > 0) hi = mid; else lo = mid;
+  }
+  const a = (lo + hi) / 2;
+  return { a, i: condition(a).i };
+}
+
+// ─── the ground track ───────────────────────────────────────────────────────
+
+export interface TrackPoint { t: number; lat: number; lon: number; alt: number }
+
+/**
+ * The sub-satellite points from `t0` to `t1` s after the epoch, `n` of them. The latitude here is the geocentric one
+ * (the angle of the position above the equator), not the WGS-84 latitude `OrbitState.lat` carries since W-O: the one
+ * reader, src/orbit/coverage.ts, takes each point as a direction from the Earth's centre in spherical geometry.
+ * The height is the state's (WGS-84).
+ */
+export function groundTrack(o: Orbit, t0: number, t1: number, n: number, j2: boolean): TrackPoint[] {
+  const out: TrackPoint[] = [];
+  for (let k = 0; k < n; k++) {
+    const t = t0 + ((t1 - t0) * k) / Math.max(1, n - 1);
+    const s = stateAt(o, t, j2);
+    out.push({ t, lat: Math.asin(s.r.z / Math.hypot(s.r.x, s.r.y, s.r.z)), lon: s.lon, alt: s.alt });
+  }
+  return out;
+}
+
+// ─── Kepler's laws ──────────────────────────────────────────────────────────
+
+/**
+ * Kepler's second law, to be seen: the orbit cut into `count` arcs the
+ * satellite flies in equal times (equal steps of mean anomaly). Returns the
+ * true anomalies of the cuts, `count + 1` of them from perigee round to
+ * perigee; the sectors they make with the focus all have the same area.
+ */
+export function equalTimeCuts(e: number, count: number): number[] {
+  const cuts: number[] = [];
+  for (let k = 0; k <= count; k++) cuts.push(k === count ? TWO_PI : trueFromMean((TWO_PI * k) / count, e));
+  return cuts;
+}
+
+/** The area the radius sweeps between two true anomalies, m² (the sector at the focus). */
+export function sectorArea(o: Pick<Orbit, 'a' | 'e'>, nu1: number, nu2: number): number {
+  // area = (h/2) · Δt, with the time from Kepler's equation
+  const h = Math.sqrt(MU_EARTH * o.a * (1 - o.e * o.e)), n = Math.sqrt(MU_EARTH / o.a ** 3);
+  let dM = meanFromTrue(wrap2pi(nu2), o.e) - meanFromTrue(wrap2pi(nu1), o.e);
+  if (nu2 - nu1 >= TWO_PI - 1e-12) dM = TWO_PI;
+  else if (dM < 0) dM += TWO_PI;
+  return (h / 2) * (dM / n);
+}
+
+// ─── Newton's cannon ────────────────────────────────────────────────────────
+
+export type CannonOutcome = 'impact' | 'orbit' | 'escape';
+
+export interface CannonShot {
+  outcome: CannonOutcome;
+  /** the path in the plane of the shot, Earth's centre at the origin, the cannon at (0, r₀), m */
+  path: { x: number; y: number }[];
+  /**
+   * when the ball is at each point of the path, s after the shot — from
+   * Kepler's second law, dt = r² dν / h, so a drawing that moves the ball by
+   * these times shows it slow at the top and fast at the bottom
+   */
+  times: number[];
+  /** the speeds that matter at the cannon's height, m/s: a circle, and escape */
+  vCircular: number;
+  vEscape: number;
+  /** for an impact: how far round the Earth, m along the surface, and how long, s */
+  range?: number;
+  flightTime?: number;
+  /** for an orbit: its period, s, and how high it gets, m above the surface */
+  period?: number;
+  apogeeAlt?: number;
+}
+
+/**
+ * Newton's thought experiment (*A Treatise of the System of the World*, 1728):
+ * a cannon on a mountain `altitude` m high fires at `speed` m/s, `elevation`
+ * rad above the horizontal, with no air. The ball flies a conic about the
+ * Earth's centre — an ellipse that meets the ground, a closed orbit, or an
+ * escape. The path is the exact Kepler conic, sampled.
+ */
+export function newtonsCannon(altitude: number, speed: number, elevation = 0, samples = 360): CannonShot {
+  const r0 = R_EARTH + altitude;
+  const vCircular = Math.sqrt(MU_EARTH / r0), vEscape = Math.sqrt(2 * MU_EARTH / r0);
+  // the cannon at (0, r0), firing towards +x (eastward on the drawing)
+  const r = { x: 0, y: r0, z: 0 }, v = { x: speed * Math.cos(elevation), y: speed * Math.sin(elevation), z: 0 };
+  const hz = r.x * v.y - r.y * v.x; // negative: clockwise, seen from +z
+  const energy = speed * speed / 2 - MU_EARTH / r0;
+  const hm = Math.abs(hz);
+  const p = hm * hm / MU_EARTH;
+  const e = Math.sqrt(Math.max(0, 1 + 2 * energy * hm * hm / (MU_EARTH * MU_EARTH)));
+  // true anomaly at launch: r0 = p/(1 + e cos ν0), outward speed v_r = (μ/h) e sin ν0
+  const vr = (r.x * v.x + r.y * v.y) / r0;
+  let nu0 = e > 1e-12 ? Math.acos(Math.max(-1, Math.min(1, (p / r0 - 1) / e))) : 0;
+  if (vr < 0) nu0 = -nu0;
+  // the polar angle of the path, measured clockwise from the cannon (the drawing's +y axis)
+  const at = (nu: number): { x: number; y: number; rr: number } => {
+    const rr = p / (1 + e * Math.cos(nu));
+    const phi = nu - nu0;
+    return { x: rr * Math.sin(phi), y: rr * Math.cos(phi), rr };
+  };
+  const shot: CannonShot = { outcome: 'orbit', path: [], times: [], vCircular, vEscape };
+  if (speed <= 0 || hm === 0) return { ...shot, outcome: 'impact', path: [{ x: 0, y: r0 }], times: [0], range: 0, flightTime: 0 };
+  // where r = R, past the launch: cos ν = (p/R − 1)/e
+  const cosHit = e > 1e-12 ? (p / R_EARTH - 1) / e : 2;
+  const hits = cosHit >= -1 && cosHit <= 1;
+  let nuEnd: number;
+  if (hits) {
+    const nuHit = Math.acos(cosHit); // 0..π: the descending crossing is at 2π − nuHit
+    nuEnd = 2 * Math.PI - nuHit;
+    if (nuEnd <= nu0) nuEnd += 2 * Math.PI;
+    shot.outcome = 'impact';
+  } else if (e < 1) {
+    nuEnd = nu0 + 2 * Math.PI;
+    shot.outcome = 'orbit';
+    const a = p / (1 - e * e);
+    shot.period = 2 * Math.PI * Math.sqrt(a ** 3 / MU_EARTH);
+    shot.apogeeAlt = a * (1 + e) - R_EARTH;
+  } else {
+    // out along the escape: until the ball is ten Earth radii away, short of the asymptote
+    const nuMax = Math.acos(-1 / e) - 1e-6;
+    const cosFar = (p / (10 * R_EARTH) - 1) / e;
+    nuEnd = Math.min(nuMax, cosFar >= -1 && cosFar <= 1 ? Math.acos(cosFar) : nuMax);
+    shot.outcome = 'escape';
+  }
+  const dNu = (nuEnd - nu0) / samples;
+  let time = 0, rPrev = 0;
+  for (let k = 0; k <= samples; k++) {
+    const pt = at(nu0 + dNu * k);
+    if (k > 0) time += ((rPrev * rPrev + pt.rr * pt.rr) / 2) * dNu / hm; // the trapezoid rule on r²/h
+    shot.path.push({ x: pt.x, y: pt.y });
+    shot.times.push(time);
+    rPrev = pt.rr;
+  }
+  if (shot.outcome === 'impact') {
+    shot.range = R_EARTH * (nuEnd - nu0);
+    shot.flightTime = conicTime(p, e, nu0, nuEnd);
+  }
+  return shot;
+}
+
+/** Time of flight along an ellipse from ν₁ to ν₂ (ν₂ > ν₁), s. */
+function conicTime(p: number, e: number, nu1: number, nu2: number): number {
+  const a = p / (1 - e * e), n = Math.sqrt(MU_EARTH / a ** 3);
+  const M = (nu: number): number => {
+    const turns = Math.floor(nu / (2 * Math.PI));
+    return meanFromTrue(nu - 2 * Math.PI * turns, e) + 2 * Math.PI * turns;
+  };
+  return (M(nu2) - M(nu1)) / n;
 }

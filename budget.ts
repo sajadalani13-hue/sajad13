@@ -1,239 +1,200 @@
 /**
- * A vehicle's Δv budget phase by phase, and the figures a designer reads off
- * it: thrust-to-weight at each ignition, structural ratio, propellant and
- * payload fractions (roadmap D02–D05; one core that the remix, the parts
- * builder, the test facilities and the optimal-staging page all call).
+ * The propellant a plan costs (roadmap O03, docs/ROADMAP-PART2-3.md): the
+ * spacecraft in orbit — one a flight handed on (S03) with what is left in
+ * its tanks, or one described by hand — against the plan's burns, by the
+ * rocket equation (Tsiolkovsky): each burn takes the spacecraft from m to
+ * m·exp(−Δv/(Isp·g₀)), and lasts as long as its engine takes to burn the
+ * difference. Where the tanks run dry the plan stops being flyable, and the
+ * budget says how far short it is.
  *
- * Why a second walk instead of splitting `VehicleModel.deltaVRemaining`: that
- * walk feeds the mission planner (`dvStrong`) and the telemetry every recorded
- * flight is checked against. Rewriting it as a sum of per-stage parts would
- * re-associate its additions and could move the last bit of every built-in
- * flight. So it stays as it is, and this module replays the same walk over the
- * same `VehicleModel` state: usable propellant (recovery reserves held back),
- * the strap-on parallel phase split at booster burnout, the fairing dropped at
- * the first staging boundary. It adds the phases in the order the model adds
- * them, so the sum of `dv` here is the model's own `deltaVRemaining()`
- * (tests/design-budget.test.ts holds it to that and to the rocket equation
- * worked by hand from the spec).
- *
- * Ideal means what the model's walk means: vacuum Isp, full throttle, no
- * gravity or drag loss, no start-up or tail-off transients. Burn times are the
- * full-throttle ones; a flight that throttles for max-Q or for the
- * acceleration limit burns longer.
- *
- * DOM-free, SI units throughout (kg, m/s, s, N).
+ * DOM-free, SI units; tests/budget.test.ts holds it to the rocket equation.
  */
-import type { VehicleSpec } from '../types';
 import { G0 } from '../physics/constants';
-import { VehicleModel, engineMassFlow, engineThrust, liftoffThrust, solidProfile } from '../physics/vehicle';
+import { add, norm, scale, sub, type Vec3 } from '../physics/vec3';
+import { stateOnPlan, type Plan } from './maneuvers';
+import { stateAt } from './kepler';
+import type { OrbitHandoff } from './handoff';
+import { SATELLITES } from '../data/satellites';
 
-/**
- * `parallel`: a first stage burning with its strap-ons, until they run dry.
- * `core`: the same stage burning on alone after the strap-on casings are gone.
- * `serial`: a stage burning by itself, the whole of its load.
- */
-export type PhaseKind = 'parallel' | 'core' | 'serial';
+/** A spacecraft with an engine: its mass now (tanks and all), what is in the tanks, the engine's Isp and thrust. */
+export interface Craft {
+  mass: number;
+  propellant: number;
+  /** s */
+  isp: number;
+  /** N */
+  thrust: number;
+}
 
-export interface PhaseBudget {
-  stageIndex: number;
-  stageId: string;
-  phase: PhaseKind;
-  /** stack mass when the phase starts, kg */
-  m0: number;
-  /** stack mass when it ends, before anything is dropped, kg */
-  mf: number;
-  /** effective exhaust speed, m/s: G0·ispVac, flow-weighted over core and strap-ons in a parallel phase */
-  ve: number;
-  /** ideal Δv of the phase, m/s: ve·ln(m0/mf) */
+export interface BurnBudget {
+  /** m/s */
   dv: number;
-  /** full-throttle burn time, s (Infinity for propellant no running engine can burn) */
-  burnTime: number;
+  /** kg burned, the mass before and after */
+  propellant: number;
+  massBefore: number;
+  massAfter: number;
+  /** how long the engine runs, s */
+  duration: number;
+  /** the tanks ran dry before this burn was done */
+  short: boolean;
 }
 
-export interface BoosterFigures {
-  id: string;
-  count: number;
-  /** ε = ms/(ms+mp) of one unit */
-  structuralRatio: number;
-  /** mp/(ms+mp) of one unit */
-  propellantFraction: number;
+export interface Budget {
+  craft: Craft;
+  /** the Δv the tanks hold, m/s */
+  available: number;
+  burns: BurnBudget[];
+  /** kg the plan burns, and what is left (never below zero) */
+  used: number;
+  left: number;
+  enough: boolean;
+  /** m/s the plan needs beyond what the tanks hold (0 when enough) */
+  shortfall: number;
 }
 
-export interface StageFigures {
-  stageIndex: number;
-  stageId: string;
-  /** thrust over weight when the stage lights; for stage 0 the liftoff figure */
-  twIgnition: number;
-  /** the mass it lights under, kg */
-  ignitionMass: number;
-  /** ε = ms/(ms+mp), the stage's own dry and propellant masses (strap-ons apart) */
-  structuralRatio: number;
-  /** mp/(ms+mp) */
-  propellantFraction: number;
-  /** the strap-on groups the stage carries, per unit (stage 0 only; empty elsewhere) */
-  boosters: BoosterFigures[];
+/** The exhaust speed Isp·g₀, m/s. */
+export const exhaustSpeed = (isp: number): number => isp * G0;
+
+/**
+ * What is wrong with a spacecraft, or null when it can be budgeted (audit
+ * 2026-09-27 A2): a mass above zero, propellant from none to less than that
+ * mass — the tanks are part of the spacecraft, so something is always left
+ * when they are dry — and an engine with an Isp and a thrust. The first
+ * problem found, in the order of the fields.
+ */
+export type CraftProblem = 'mass' | 'propellant' | 'propellantOverMass' | 'isp' | 'thrust';
+
+export function craftProblem(c: Craft): CraftProblem | null {
+  if (!(Number.isFinite(c.mass) && c.mass > 0)) return 'mass';
+  if (!(Number.isFinite(c.propellant) && c.propellant >= 0)) return 'propellant';
+  if (!(c.propellant < c.mass)) return 'propellantOverMass';
+  if (!(Number.isFinite(c.isp) && c.isp > 0)) return 'isp';
+  if (!(Number.isFinite(c.thrust) && c.thrust > 0)) return 'thrust';
+  return null;
 }
 
-export interface VehicleFigures {
-  phases: PhaseBudget[];
-  stages: StageFigures[];
-  /** Σ dv over the phases, m/s: the model's `idealDeltaV(spec, payloadKg)` */
-  totalDv: number;
-  /** the setup panel's T/W, liftoff thrust / (liftoff mass · G0) */
-  liftoffTW: number;
-  liftoffMass: number;
-  /** N, sea level, all ground-lit engines, a solid's head-end factor applied (`liftoffThrust`) */
-  liftoffThrust: number;
-  /** payload / liftoff mass */
-  payloadFraction: number;
+/** The ranges of the own spacecraft's fields (O03), SI. */
+export const CRAFT_LIMITS = {
+  mass: { min: 10, max: 20_000 },
+  propellant: { min: 0, max: 15_000 },
+  isp: { min: 50, max: 5000 },
+  thrust: { min: 0.01, max: 5000 },
+} as const;
+
+/**
+ * The most propellant a spacecraft of `mass` may be set to carry (audit
+ * 2026-09-27 A2): the field's range, and 1 kg below the mass, so that the
+ * slider's far end is still a spacecraft.
+ */
+export const maxPropellant = (mass: number): number =>
+  Math.max(CRAFT_LIMITS.propellant.min, Math.min(CRAFT_LIMITS.propellant.max, mass - 1));
+
+function check(c: Craft): void {
+  const p = craftProblem(c);
+  if (p) throw new RangeError(`not a spacecraft to budget (${p}): ${JSON.stringify(c)}`);
 }
 
 /**
- * The phases still to burn from a model's current state: the active stage and
- * everything above it, the spacecraft's own propulsion excluded (as the
- * model's walk excludes it). A replay of `VehicleModel.deltaVRemaining`, line
- * for line in the mass bookkeeping, so that Σ dv is that function's value;
- * read that walk's comment for why strap-ons are a phase of their own and where
- * the fairing goes. Two of its simplifications carry over and are the model's,
- * not this module's: every strap-on group burns at the first group's Isp, and
- * an air-lit group (`igniteAt`) is counted in the parallel phase from liftoff.
+ * What a spacecraft's tanks hold as Δv: Isp·g₀·ln(m / (m − propellant)), m/s.
+ * Always finite: a craft craftProblem() rejects is thrown out (audit
+ * 2026-09-27 A2 — more propellant than mass once made this Infinity).
  */
-export function phaseBudgets(vm: VehicleModel): PhaseBudget[] {
-  const out: PhaseBudget[] = [];
-  const act = vm.active;
-  if (!act) return out;
-  let mass = vm.totalMass();
-  let fairing = vm.fairingAttached && vm.spec.fairing ? vm.spec.fairing.mass : 0;
-  const stagesAbove = vm.stages.filter((s) => s.attached && s.index >= act.index && !s.spec.isSpacecraft);
-  if (fairing > 0 && act.index > 0) {
-    mass -= fairing;
-    fairing = 0;
-  }
-  for (const st of stagesAbove) {
-    const e = st.spec.engine;
-    const coreProp = vm.usablePropellant(st);
-    const veCore = G0 * e.ispVac;
-    let boosterProp = 0;
-    let boosterFlow = 0;
-    let boosterDry = 0;
-    let boosterVe = veCore;
-    if (st.index === act.index) {
-      for (const b of st.boosters) {
-        if (!b.attached) continue;
-        boosterProp += vm.usableBoosterPropellant(b) * b.spec.count;
-        boosterFlow += b.spec.count * b.spec.engine.count * engineMassFlow(b.spec.engine);
-        boosterDry += (b.spec.dryMass + (b.propellant - vm.usableBoosterPropellant(b))) * b.spec.count;
-      }
-      if (boosterProp > 0) boosterVe = G0 * st.boosters[0].spec.engine.ispVac;
-    }
-    // The walk floors the core flow at 1e-9 kg/s so that a stage with every
-    // engine out still divides; the burn time uses the real flow instead.
-    const runningFlow = e.count * st.engineFraction * engineMassFlow(e);
-    const coreFlow = Math.max(1e-9, runningFlow);
-    const burnTime = (prop: number): number => (prop <= 0 ? 0 : runningFlow > 0 ? prop / runningFlow : Infinity);
-    const at = { stageIndex: st.index, stageId: st.spec.id };
-    if (boosterProp > 0 && boosterFlow > 0) {
-      const tPar = boosterProp / boosterFlow;
-      const coreInPar = Math.min(coreProp, coreFlow * tPar);
-      const burned = boosterProp + coreInPar;
-      const ve = (coreFlow * veCore + boosterFlow * boosterVe) / (coreFlow + boosterFlow);
-      out.push({ ...at, phase: 'parallel', m0: mass, mf: mass - burned, ve, dv: mass > burned ? ve * Math.log(mass / (mass - burned)) : 0, burnTime: tPar });
-      mass -= burned + boosterDry;
-      // Listed even when the core ran dry with its strap-ons, so that a strap-on
-      // stage always has both rows; it is then worth nothing. Falcon Heavy and
-      // Angara A5 do: their cores carry their strap-ons' load at their flow, and
-      // the walk flies the core at full throttle throughout (it does not read
-      // `throttleWithBoosters`).
-      const coreLeft = coreProp - coreInPar;
-      out.push({ ...at, phase: 'core', m0: mass, mf: mass - coreLeft, ve: veCore, dv: coreLeft > 0 && mass > coreLeft ? veCore * Math.log(mass / (mass - coreLeft)) : 0, burnTime: burnTime(coreLeft) });
-      mass -= coreLeft;
-    } else {
-      out.push({ ...at, phase: 'serial', m0: mass, mf: mass - coreProp, ve: veCore, dv: coreProp > 0 && mass > coreProp ? veCore * Math.log(mass / (mass - coreProp)) : 0, burnTime: burnTime(coreProp) });
-      mass -= coreProp;
-    }
-    mass -= st.spec.dryMass + (st.propellant - coreProp);
-    if (fairing > 0) {
-      mass -= fairing;
-      fairing = 0;
-    }
-  }
-  return out;
+export function deltaVAvailable(c: Craft): number {
+  check(c);
+  return exhaustSpeed(c.isp) * Math.log(c.mass / (c.mass - c.propellant));
 }
-
-/** The phases of a vehicle on the pad with this payload (roadmap D03's stage-by-stage Δv). */
-export function stageBudgets(spec: VehicleSpec, payloadKg: number): PhaseBudget[] {
-  return phaseBudgets(new VehicleModel(spec, payloadKg));
-}
-
-/** Σ dv, added in walk order: the order `deltaVRemaining` adds them in. */
-export function totalDv(phases: readonly PhaseBudget[]): number {
-  let dv = 0;
-  for (const p of phases) dv += p.dv;
-  return dv;
-}
-
-const structural = (dry: number, prop: number): { structuralRatio: number; propellantFraction: number } => ({
-  structuralRatio: dry / (dry + prop),
-  propellantFraction: prop / (dry + prop),
-});
 
 /**
- * Everything the builder shows about a design at a payload (roadmap D02, D03,
- * D05).
- *
- * T/W at ignition:
- * - Stage 0 is the setup panel's liftoff figure, `liftoffThrust / (liftoffMass·G0)`
- *   (src/ui/panel.ts `updateStats`), so the builder and the launch screen never
- *   disagree about the same vehicle.
- * - An upper stage is its vacuum thrust, a solid's head-end peak applied as
- *   `liftoffThrust` applies it, over the mass it lights under. The second stage
- *   is counted with the fairing still on, because a fairing typically comes off
- *   a minute or so into the second stage's burn (the model's walk says the
- *   same). Where a vehicle has shed it earlier the figure is slightly low,
- *   never high, so it cannot promise thrust a stage does not have. This is also
- *   the mass `VehicleModel.nextStageAccel` divides by from the pad. From the
- *   third stage on the fairing is gone, as it is in the Δv walk; that is not
- *   the conservative side, so a vehicle that still carries its fairing when
- *   its third stage lights reads high there by the fairing's share of the
- *   ignition mass.
- * - The second stage's `ignitionMass` therefore differs from its Δv phase's
- *   `m0` by the fairing mass: the walk has already dropped it.
+ * The budget of `plan` for `craft`. A spiral (Edelbaum) is one long burn of
+ * the plan's whole Δv; impulsive plans are their burns in turn. The craft
+ * must pass craftProblem() (it throws otherwise, audit 2026-09-27 A2).
  */
-export function vehicleFigures(spec: VehicleSpec, payloadKg: number): VehicleFigures {
-  const vm = new VehicleModel(spec, payloadKg);
-  const m0 = vm.totalMass();
-  const T0 = liftoffThrust(spec);
-  const liftoffTW = T0 / (m0 * G0);
-  const phases = phaseBudgets(vm);
-  const stages: StageFigures[] = spec.stages.map((st, i) => {
-    let ignitionMass = m0;
-    let tw = liftoffTW;
-    if (i > 0) {
-      // summed in `nextStageAccel`'s order: stages, then payload, then fairing
-      ignitionMass = 0;
-      for (let j = i; j < spec.stages.length; j++) ignitionMass += spec.stages[j].dryMass + spec.stages[j].propellantMass;
-      ignitionMass += payloadKg;
-      if (i === 1 && spec.fairing) ignitionMass += spec.fairing.mass;
-      const e = st.engine;
-      const thrust = e.count * engineThrust(e, 0) * (e.solid ? solidProfile(0, e.peakFactor) : 1);
-      tw = thrust / (ignitionMass * G0);
-    }
-    return {
-      stageIndex: i,
-      stageId: st.id,
-      twIgnition: tw,
-      ignitionMass,
-      ...structural(st.dryMass, st.propellantMass),
-      boosters: (st.boosters ?? []).map((b) => ({ id: b.id, count: b.count, ...structural(b.dryMass, b.propellantMass) })),
-    };
+export function budgetFor(plan: Pick<Plan, 'burns' | 'spiral' | 'totalDv'>, craft: Craft): Budget {
+  check(craft);
+  const ve = exhaustSpeed(craft.isp), mdot = craft.thrust / ve;
+  const dvs = plan.spiral ? [plan.totalDv] : plan.burns.map((b) => norm(b.dv));
+  let mass = craft.mass, tank = craft.propellant, used = 0, dry = false;
+  const burns: BurnBudget[] = dvs.map((dv) => {
+    const after = mass * Math.exp(-dv / ve), need = mass - after;
+    const short = dry || need > tank + 1e-9;
+    const burned = short ? Math.max(0, tank) : need;
+    const b: BurnBudget = { dv, propellant: burned, massBefore: mass, massAfter: mass - burned, duration: mdot > 0 ? burned / mdot : Infinity, short };
+    mass -= burned; tank -= burned; used += burned;
+    if (short) dry = true;
+    return b;
   });
-  return {
-    phases,
-    stages,
-    totalDv: totalDv(phases),
-    liftoffTW,
-    liftoffMass: m0,
-    liftoffThrust: T0,
-    payloadFraction: payloadKg / m0,
-  };
+  const available = deltaVAvailable(craft), total = dvs.reduce((s, x) => s + x, 0);
+  const enough = !dry;
+  return { craft, available, burns, used, left: Math.max(0, craft.propellant - used), enough, shortfall: enough ? 0 : Math.max(0, total - available) };
+}
+
+/**
+ * Why a plan's final orbit may not be carried on from ("Carry on from the
+ * new orbit"), or null when it may (audit 2026-09-27 A3):
+ * - 'notYet': nothing to carry on from yet — no burn, and the plan still
+ *   running (a spiral under way);
+ * - 'craft': the chosen spacecraft cannot be one (craftProblem, A2);
+ * - 'fuel': its tanks run dry before the plan is flown, so the orbit at the
+ *   end is the ideal plan's, not one this spacecraft gets to.
+ * With no spacecraft chosen (Δv only) the ideal plan is what was asked for,
+ * and it may be carried on from, as before.
+ */
+export type AdoptBlock = 'notYet' | 'craft' | 'fuel';
+
+export function adoptBlock(plan: Pick<Plan, 'burns' | 'spiral' | 'totalDv' | 'arrival'>, now: number, craft: Craft | null): AdoptBlock | null {
+  if (plan.arrival > now && plan.burns.length === 0) return 'notYet';
+  if (!craft) return null;
+  if (craftProblem(craft)) return 'craft';
+  return budgetFor(plan, craft).enough ? null : 'fuel';
+}
+
+/**
+ * Where a spacecraft whose tanks run dry gets to (audit 2026-09-27 A3, the
+ * alternative to D3): the plan flown up to the burn the tanks run dry in,
+ * that burn only as far as its propellant goes — Δv = Isp·g₀·ln(m_before /
+ * m_after) along the burn's direction — and none after it; a spiral as far
+ * along as that Δv takes it (its Δv grows evenly with time). The state then
+ * (ECI, SI) and when, s after the start orbit's epoch; null when the tanks
+ * hold the whole plan.
+ */
+export function reachedState(plan: Plan, budget: Budget, j2: boolean): { r: Vec3; v: Vec3; t: number } | null {
+  if (budget.enough) return null;
+  const k = budget.burns.findIndex((b) => b.short);
+  const bb = budget.burns[k];
+  const got = bb.propellant > 0 ? exhaustSpeed(budget.craft.isp) * Math.log(bb.massBefore / bb.massAfter) : 0;
+  const sp = plan.spiral;
+  if (sp) {
+    const t = sp.t0 + sp.duration * Math.min(1, got / plan.totalDv);
+    const s = stateOnPlan(plan, t, j2);
+    return { r: s.r, v: s.v, t };
+  }
+  const burn = plan.burns[k], dv = norm(burn.dv);
+  // the state just before the burn: on the segment it is made from (one per burn, src/orbit/maneuvers.ts), else
+  // the plan's state at the burn — just after it — with the burn taken back off
+  const seg = plan.segments.length === plan.burns.length + 1 ? plan.segments[k] : null;
+  const before = seg ? stateAt(seg.orbit, burn.t - seg.t0, j2) : (({ r, v }) => ({ r, v: sub(v, burn.dv) }))(stateOnPlan(plan, burn.t, j2));
+  return { r: before.r, v: dv > 0 ? add(before.v, scale(burn.dv, got / dv)) : before.v, t: burn.t };
+}
+
+/** The spacecraft after a plan flown: lighter by what it burned. */
+export function craftAfter(b: Budget): Craft {
+  return { ...b.craft, mass: b.craft.mass - b.used, propellant: b.left };
+}
+
+/** A handed-on spacecraft with an engine, as a craft; null when it has none. */
+export function craftFromHandoff(h: Pick<OrbitHandoff, 'spacecraft'>): Craft | null {
+  const p = h.spacecraft.propulsion;
+  return p ? { mass: h.spacecraft.mass, propellant: p.propellantMass, isp: p.isp, thrust: p.thrust } : null;
+}
+
+/**
+ * A spacecraft to start from when there is none from a flight: the
+ * catalogue's weather satellite (src/data/satellites.ts) — 1 800 kg, 42 %
+ * of it propellant, a 400 N engine of Isp 315 s — a typical geostationary
+ * bus.
+ */
+export function defaultCraft(): Craft {
+  const w = SATELLITES.find((s) => s.id === 'weather')!;
+  const p = w.propulsion!;
+  return { mass: w.mass, propellant: p.propellantFraction * w.mass, isp: p.isp, thrust: p.thrust };
 }
